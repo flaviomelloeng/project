@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="pt-PT">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Solfejo para Acorde</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 520px; margin: 24px auto; padding: 0 16px; }
+    button { font-size: 16px; padding: 12px 18px; margin-right: 8px; margin-bottom: 8px; cursor: pointer; }
+    .card { border: 1px solid #ddd; border-radius: 10px; padding: 16px; margin-top: 16px; }
+    .acorde { font-size: 44px; font-weight: 700; margin: 8px 0; }
+    .muted { color: #555; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <h2>Solfejo → Acorde</h2>
+  <p class="muted">Permita o microfone e solfeje notas longas (ex.: Dó, Mi, Sol).</p>
+
+  <button id="btnStart">Iniciar escuta</button>
+  <button id="btnStop" disabled>Parar</button>
+  <button id="btnSave" disabled>Guardar na folha</button>
+
+  <div class="card">
+    <div>Acorde sugerido:</div>
+    <div id="chord" class="acorde">—</div>
+    <div id="noteInfo" class="muted">Nota atual: — | Hz: —</div>
+    <div id="histNotes" class="muted">Notas estáveis: —</div>
+    <div id="status" class="muted" style="margin-top:8px;"></div>
+  </div>
+
+  <script>
+    const WEBHOOK_URL = "https://script.google.com/macros/s/AKfycby0vgpE9vaQh7GyohMsndwEAmlF5agd-DSQTEZSb80DtkGAdmvJyx2elwToYgSFT6t8/exec";
+    const NOTES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+
+    const CHORD_RULES = [
+      { name: "C",  pcs: [0, 4, 7] },
+      { name: "Dm", pcs: [2, 5, 9] },
+      { name: "Em", pcs: [4, 7, 11] },
+      { name: "F",  pcs: [5, 9, 0] },
+      { name: "G",  pcs: [7, 11, 2] },
+      { name: "Am", pcs: [9, 0, 4] },
+      { name: "G7", pcs: [7, 11, 2, 5] }
+    ];
+
+    let audioCtx, analyser, source, stream, rafId;
+    let buffer;
+    let stableNotes = [];
+    let lastPc = null;
+    let sameCount = 0;
+    let currentChord = "—";
+
+    const $ = (id) => document.getElementById(id);
+
+    function freqToMidi(freq) {
+      return Math.round(69 + 12 * Math.log2(freq / 440));
+    }
+
+    function autoCorrelate(buf, sampleRate) {
+      let rms = 0;
+      for (let i = 0; i < buf.length; i++) rms += buf[i] * buf[i];
+      rms = Math.sqrt(rms / buf.length);
+      if (rms < 0.015) return -1;
+
+      let r1 = 0, r2 = buf.length - 1, thres = 0.2;
+      for (let i = 0; i < buf.length / 2; i++) {
+        if (Math.abs(buf[i]) < thres) { r1 = i; break; }
+      }
+      for (let i = 1; i < buf.length / 2; i++) {
+        if (Math.abs(buf[buf.length - i]) < thres) { r2 = buf.length - i; break; }
+      }
+
+      const trimmed = buf.slice(r1, r2);
+      const size = trimmed.length;
+      const c = new Array(size).fill(0);
+      for (let i = 0; i < size; i++) {
+        for (let j = 0; j < size - i; j++) c[i] += trimmed[j] * trimmed[j + i];
+      }
+
+      let d = 0;
+      while (c[d] > c[d + 1]) d++;
+      let maxVal = -1, maxPos = -1;
+      for (let i = d; i < size; i++) {
+        if (c[i] > maxVal) { maxVal = c[i]; maxPos = i; }
+      }
+      if (maxPos <= 0) return -1;
+      return sampleRate / maxPos;
+    }
+
+    function inferChord(pcs) {
+      if (!pcs.length) return "—";
+      const set = new Set(pcs);
+      let best = { name: NOTES[pcs[0]], score: -1 };
+      for (const rule of CHORD_RULES) {
+        let hits = 0;
+        for (const p of rule.pcs) if (set.has(p)) hits++;
+        const rootBonus = set.has(rule.pcs[0]) ? 0.5 : 0;
+        const score = hits + rootBonus - Math.abs(rule.pcs.length - set.size) * 0.15;
+        if (score > best.score) best = { name: rule.name, score };
+      }
+      return best.name;
+    }
+
+    function loop() {
+      analyser.getFloatTimeDomainData(buffer);
+      const freq = autoCorrelate(buffer, audioCtx.sampleRate);
+
+      if (freq > 75 && freq < 1000) {
+        const midi = freqToMidi(freq);
+        const pc = ((midi % 12) + 12) % 12;
+        const noteName = NOTES[pc] + (Math.floor(midi / 12) - 1);
+        $("noteInfo").textContent = `Nota atual: ${noteName} | ${freq.toFixed(1)} Hz`;
+
+        if (pc === lastPc) {
+          sameCount++;
+          if (sameCount === 6) {
+            stableNotes.push(pc);
+            if (stableNotes.length > 6) stableNotes.shift();
+            currentChord = inferChord(stableNotes);
+            $("chord").textContent = currentChord;
+            $("histNotes").textContent = "Notas estáveis: " + stableNotes.map(p => NOTES[p]).join(" - ");
+          }
+        } else {
+          lastPc = pc;
+          sameCount = 1;
+        }
+      }
+      rafId = requestAnimationFrame(loop);
+    }
+
+    $("btnStart").onclick = async () => {
+      try {
+        stableNotes = [];
+        lastPc = null;
+        sameCount = 0;
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        source = audioCtx.createMediaStreamSource(stream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 2048;
+        buffer = new Float32Array(analyser.fftSize);
+        source.connect(analyser);
+
+        $("btnStart").disabled = true;
+        $("btnStop").disabled = false;
+        $("btnSave").disabled = false;
+        $("status").textContent = "A ouvir...";
+        loop();
+      } catch (err) {
+        $("status").textContent = "Erro ao aceder ao microfone: " + err.message;
+      }
+    };
+
+    $("btnStop").onclick = () => {
+      cancelAnimationFrame(rafId);
+      if (stream) stream.getTracks().forEach(t => t.stop());
+      if (audioCtx) audioCtx.close();
+      $("btnStart").disabled = false;
+      $("btnStop").disabled = true;
+      $("status").textContent = "Escuta em pausa.";
+    };
+
+    $("btnSave").onclick = async () => {
+      try {
+        const payload = {
+          acorde: currentChord,
+          notas: stableNotes.map(p => NOTES[p]).join(","),
+          origem: "github-pages-web-audio"
+        };
+        $("status").textContent = "A enviar...";
+        await fetch(WEBHOOK_URL, {
+          method: "POST",
+          mode: "no-cors",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        $("status").textContent = `Guardado: ${currentChord}`;
+      } catch (err) {
+        $("status").textContent = "Falha ao guardar: " + err.message;
+      }
+    };
+  </script>
+</body>
+</html>
